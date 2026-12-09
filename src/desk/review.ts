@@ -10,6 +10,11 @@ export function assemble(chart:Buffer, works:Buffer[], profile:unknown, minute:n
   return assembleSources(frozen,overlays,profile,minute);
 }
 
+export function assembleFrozen(chart:FrozenChart, works:Buffer[], profile:unknown, minute:number) {
+  const overlays=works.map(decodeWorks);
+  return assembleSources(chart,overlays,profile,minute);
+}
+
 function assembleSources(chart:FrozenChart,works:FrozenWorks[],profile:unknown,minute:number) {
   const policy=parseProfile(profile);
   const net=routeMap(chart,restrictions(chart,works,minute),policy);

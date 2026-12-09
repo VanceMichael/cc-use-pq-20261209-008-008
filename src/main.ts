@@ -1,14 +1,16 @@
-import { integer, MapFault, MAX_FILE } from './format/binary.js';
-import { decodeChart, encodeChart, MAX_TIME } from './format/trails.js';
+import { integer, MapFault, MAX_FILE, strictUtf8 } from './format/binary.js';
+import { decodeChart, encodeChart, parseChart, MAX_TIME } from './format/trails.js';
 import { decodeWorks, encodeWorks } from './format/works.js';
 import { bounded, fromJson, replace } from './desk/files.js';
 import { assemble, compareReviews, corridor, explainTrail, gateOverview, inspectMinutes, inspectWalk } from './desk/review.js';
 import { networkIslands, worksSummary } from './desk/survey.js';
-import { mapTile, nearby, junction } from './desk/atlas.js';
+import { mapTile, nearby, junction, atlasGateOverview, atlasBoundary } from './desk/atlas.js';
+import { stitchTiles, stitchReview, type TileInput } from './desk/stitch.js';
 import { accessPairs, itinerary } from './network/inspection.js';
 import { editionReview } from './desk/edition.js';
 import { compareProfiles, graphHealth } from './network/corridor.js';
 import { closureNotice, markWalk, validateSlip } from './desk/evidence.js';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 const jsonLimit=2_000_000;
 const commands=[
@@ -31,6 +33,9 @@ const commands=[
   'editions OLD-CHART NEW-CHART PROFILE MINUTE',
   'profiles CHART MINUTE FROM TO PROFILE...',
   'write-review CHART PROFILE MINUTE FROM TO REPORT [WORKS...]',
+  'stitch MANIFEST',
+  'stitch-tiles TILE...',
+  'atlas-view MANIFEST',
 ];
 
 function emit(payload:unknown):void {
@@ -221,13 +226,156 @@ async function comparison(mode:string,args:string[]) {
   return false;
 }
 
+async function loadTileInput(path:string):Promise<TileInput> {
+  const name=basename(path);
+  const bytes=await bounded(path,MAX_FILE);
+  if (bytes.subarray(0,4).toString('ascii')==='LKCH') {
+    return { name, bytes };
+  }
+  try {
+    const data=JSON.parse(strictUtf8(bytes,'tile file')) as unknown;
+    return { name, chart: parseChart(data) };
+  } catch {
+    // Not a valid JSON chart: hand the bytes to the envelope decoder so the
+    // damaged sheet is recorded as a rejected tile instead of crashing.
+    return { name, bytes };
+  }
+}
+
+function manifestPaths(manifest:Record<string,unknown>,key:string,baseDir:string):string|undefined {
+  const value=manifest[key];
+  if (value===undefined) {
+    return undefined;
+  }
+  if (typeof value!=='string' || !value.length) {
+    throw new MapFault('contract',`manifest field ${key} must be a non-empty path`);
+  }
+  return isAbsolute(value)?value:join(baseDir,value);
+}
+
+async function atlasCommands(mode:string,args:string[]):Promise<boolean> {
+  const stitchModes=['stitch','stitch-tiles','merge-tiles','join-tiles'];
+  if (stitchModes.includes(mode)) {
+    // `stitch MANIFEST.json` (a JSON file with a "tiles" list) drives file
+    // outputs; otherwise all arguments are tile paths and the full report is
+    // printed to stdout.
+    let manifest:Record<string,unknown>|null=null;
+    let manifestPath:string|null=null;
+    if (mode==='stitch' && args.length===1 && /\.json$/i.test(args[0]!)) {
+      try {
+        const parsed=await fromJson(args[0]!,65_536) as unknown;
+        if (parsed && typeof parsed==='object' &&
+          Array.isArray((parsed as {tiles?:unknown}).tiles)) {
+          manifest=parsed as Record<string,unknown>;
+          manifestPath=args[0]!;
+        }
+      } catch {
+        // A JSON chart tile or unreadable file falls through to tile loading.
+      }
+    }
+    if (manifest && manifestPath) {
+      const listed=manifest.tiles;
+      if (!Array.isArray(listed) || listed.length<1 || listed.length>16 ||
+        listed.some(item=>typeof item!=='string' || !item.length)) {
+        throw new MapFault('contract','stitch manifest requires 1..16 tile paths in "tiles"');
+      }
+      const baseDir=dirname(manifestPath);
+      const inputs=[] as TileInput[];
+      for (const entry of listed as string[]) {
+        inputs.push(await loadTileInput(isAbsolute(entry)?entry:join(baseDir,entry)));
+      }
+      const result=stitchTiles(inputs);
+      const reportPath=manifestPaths(manifest,'report',baseDir);
+      const chartPath=manifestPaths(manifest,'chart',baseDir);
+      if (reportPath) {
+        await replace(reportPath,JSON.stringify(result,null,2)+'\n');
+      }
+      if (chartPath) {
+        if (!result.chart) {
+          throw new MapFault('conflict','no accepted tile chart exists; merged chart was not written');
+        }
+        await replace(chartPath,encodeChart(result.chart));
+      }
+      emit({command:'stitch',ok:result.ok,edition:result.edition,stamp:result.stamp,
+        tiles:{total:result.tiles.length,accepted:result.accepted.length,rejected:result.rejected.length},
+        boundaries:result.boundaries.length,fragments:result.fragments.length,
+        exits:result.exits.length,contacts:result.contacts.length,conflicts:result.conflicts.length,
+        report:reportPath??null,chart:chartPath??null});
+      if (!result.ok) {
+        process.exitCode=2;
+      }
+      return true;
+    }
+    if (args.length<1) {
+      return false;
+    }
+    const inputs=[] as TileInput[];
+    for (const path of args) {
+      inputs.push(await loadTileInput(path));
+    }
+    const result=stitchTiles(inputs);
+    emit(result);
+    if (!result.ok) {
+      process.exitCode=2;
+    }
+    return true;
+  }
+  if (mode==='atlas-view') {
+    if (args.length!==1) {
+      return false;
+    }
+    const manifestPath=args[0]!;
+    const manifest=await fromJson(manifestPath,65_536) as Record<string,unknown>;
+    const listed=manifest.tiles;
+    if (!Array.isArray(listed) || listed.length<1 || listed.length>16 ||
+      listed.some(item=>typeof item!=='string' || !item.length)) {
+      throw new MapFault('contract','atlas-view manifest requires 1..16 tile paths in "tiles"');
+    }
+    const baseDir=dirname(manifestPath);
+    const inputs=[] as TileInput[];
+    for (const entry of listed as string[]) {
+      inputs.push(await loadTileInput(isAbsolute(entry)?entry:join(baseDir,entry)));
+    }
+    const profilePath=manifestPaths(manifest,'profile',baseDir);
+    if (!profilePath) {
+      throw new MapFault('contract','atlas-view manifest requires a "profile" path');
+    }
+    const minuteValue=manifest.minute;
+    if (typeof minuteValue!=='number' || !Number.isSafeInteger(minuteValue)) {
+      throw new MapFault('contract','atlas-view manifest requires an integer "minute"');
+    }
+    const worksList=Array.isArray(manifest.works)?manifest.works:[];
+    if (worksList.some(item=>typeof item!=='string')) {
+      throw new MapFault('contract','atlas-view manifest "works" must be paths');
+    }
+    const profile=await fromJson(profilePath,16_384);
+    const works=[] as Buffer[];
+    for (const entry of worksList as string[]) {
+      works.push(await bounded(isAbsolute(entry)?entry:join(baseDir,entry),MAX_FILE));
+    }
+    const {stitch,review}=stitchReview(inputs,works,profile,integer(minuteValue,'observation minute',0,MAX_TIME-1));
+    emit({command:'atlas-view',ok:stitch.ok,source:review.stamp,minute:review.minute,
+      profile:review.net.profile.name,edition:stitch.edition,
+      gates:atlasGateOverview(stitch,review),boundaries:atlasBoundary(stitch,review),
+      works:worksSummary(review),
+      tiles:stitch.tiles.map(row=>({name:row.name,status:row.status,edition:row.edition,
+        rejectionCode:row.rejectionCode??null,detail:row.detail??null})),
+      conflicts:stitch.conflicts,contacts:stitch.contacts});
+    if (!stitch.ok) {
+      process.exitCode=2;
+    }
+    return true;
+  }
+  return false;
+}
+
 async function main([mode,...args]:string[]) {
   if (!mode||mode==='--help') {
     emit({usage:'npm start -- COMMAND',commands});
     return;
   }
   if (await files(mode,args) || await lookups(mode,args) || await verification(mode,args) ||
-      await delivery(mode,args) || await comparison(mode,args)) {
+      await delivery(mode,args) || await comparison(mode,args) || await atlasCommands(mode,args)) {
     return;
   }
   throw new MapFault('contract','unknown command or incorrect argument count');

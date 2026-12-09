@@ -1,6 +1,19 @@
 import { identifier, integer, MapFault } from '../format/binary.js';
 import type { Trail, Vertex } from '../format/trails.js';
 import type { Review } from './review.js';
+import { gateOverview } from './review.js';
+import type { StitchResult } from './stitch.js';
+
+export {
+  stitchTiles, mergeTiles, combineTiles, joinTiles, stitchCharts, stitchAtlas,
+  mergeAtlas, combineAtlas, stitchSheets, mergeTileCharts, atlasStitch,
+  stitchReview, reviewTile,
+} from './stitch.js';
+export type {
+  StitchResult, StitchOptions, StitchReview, TileInput, TileReport, TileDescriptor,
+  BoundaryReport, SeamReport, FragmentReport, SharedVertexReport, SharedTrailReport,
+  ExitReport, GeometricContact, StitchConflict,
+} from './stitch.js';
 
 interface Area {
   minX:number;
@@ -121,4 +134,33 @@ export function junction(review:Review,idValue:string) {
     }
   }
   return {source:review.stamp,vertex,links};
+}
+
+/**
+ * One row per *physical* gate in the stitched atlas: a gate registered by both
+ * adjacent sheets collapses to a single row with both sources, so the same
+ * exit is never counted twice.
+ */
+export function atlasGateOverview(stitch:StitchResult, review:Review) {
+  const provenance=new Map(stitch.exits.map(exit=>[exit.id,exit]));
+  return gateOverview(review).map(row=>{
+    const exit=provenance.get(row.gate);
+    return { ...row, shared:exit?.shared??false, sources:exit?.sources??[review.net.chart.edition] };
+  });
+}
+
+/**
+ * Query every registered boundary node through the merged route map and pair
+ * the result with each sheet's local side. Querying from either side of the
+ * seam therefore resolves the same node id while `away`/`towards` keep the
+ * registered bidirectional or one-way obligations.
+ */
+export function atlasBoundary(stitch:StitchResult, review:Review) {
+  return stitch.seams.map(seam=>({
+    node:seam.node,
+    status:seam.status,
+    tiles:seam.tiles,
+    sides:seam.sides,
+    query:junction(review,seam.node),
+  }));
 }
